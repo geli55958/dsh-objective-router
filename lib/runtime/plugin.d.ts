@@ -21,6 +21,7 @@ export interface DetectorSettingsShape {
     preset: DetectorPresetName;
     jaccardThreshold: number;
     readOnlyStreakThreshold: number;
+    guiSpinThreshold: number;
     maxTurnDurationSec: number;
     escalateToL2Score: number;
     escalateToL3Score: number;
@@ -343,6 +344,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         preset: z<"conservative" | "balanced" | "sensitive", "conservative" | "balanced" | "sensitive", "defined">;
         jaccardThreshold: z<number, number, "defined">;
         readOnlyStreakThreshold: z<number, number, "defined">;
+        guiSpinThreshold: z<number, number, "defined">;
         maxTurnDurationSec: z<number, number, "defined">;
         escalateToL2Score: z<number, number, "defined">;
         escalateToL3Score: z<number, number, "defined">;
@@ -352,6 +354,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         preset: z<"conservative" | "balanced" | "sensitive", "conservative" | "balanced" | "sensitive", "defined">;
         jaccardThreshold: z<number, number, "defined">;
         readOnlyStreakThreshold: z<number, number, "defined">;
+        guiSpinThreshold: z<number, number, "defined">;
         maxTurnDurationSec: z<number, number, "defined">;
         escalateToL2Score: z<number, number, "defined">;
         escalateToL3Score: z<number, number, "defined">;
@@ -672,6 +675,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         preset: z<"conservative" | "balanced" | "sensitive", "conservative" | "balanced" | "sensitive", "defined">;
         jaccardThreshold: z<number, number, "defined">;
         readOnlyStreakThreshold: z<number, number, "defined">;
+        guiSpinThreshold: z<number, number, "defined">;
         maxTurnDurationSec: z<number, number, "defined">;
         escalateToL2Score: z<number, number, "defined">;
         escalateToL3Score: z<number, number, "defined">;
@@ -681,6 +685,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
         preset: z<"conservative" | "balanced" | "sensitive", "conservative" | "balanced" | "sensitive", "defined">;
         jaccardThreshold: z<number, number, "defined">;
         readOnlyStreakThreshold: z<number, number, "defined">;
+        guiSpinThreshold: z<number, number, "defined">;
         maxTurnDurationSec: z<number, number, "defined">;
         escalateToL2Score: z<number, number, "defined">;
         escalateToL3Score: z<number, number, "defined">;

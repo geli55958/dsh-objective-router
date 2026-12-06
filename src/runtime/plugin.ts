@@ -54,6 +54,7 @@ export interface DetectorSettingsShape {
   preset: DetectorPresetName;
   jaccardThreshold: number;
   readOnlyStreakThreshold: number;
+  guiSpinThreshold: number;
   maxTurnDurationSec: number;
   escalateToL2Score: number;
   escalateToL3Score: number;
@@ -126,6 +127,12 @@ export const Config = z.object({
         .min(1)
         .max(20)
         .default(DETECTOR_PRESETS.balanced.readOnlyStreakThreshold),
+      guiSpinThreshold: z
+        .number()
+        .step(1)
+        .min(1)
+        .max(20)
+        .default(DETECTOR_PRESETS.balanced.guiSpinThreshold),
       maxTurnDurationSec: z
         .number()
         .min(15)
@@ -142,6 +149,7 @@ export const Config = z.object({
       preset: 'balanced',
       jaccardThreshold: DETECTOR_PRESETS.balanced.jaccardThreshold,
       readOnlyStreakThreshold: DETECTOR_PRESETS.balanced.readOnlyStreakThreshold,
+      guiSpinThreshold: DETECTOR_PRESETS.balanced.guiSpinThreshold,
       maxTurnDurationSec: Math.round(DETECTOR_PRESETS.balanced.maxTurnDurationMs / 1000),
       escalateToL2Score: DETECTOR_PRESETS.balanced.escalateToL2Score,
       escalateToL3Score: DETECTOR_PRESETS.balanced.escalateToL3Score,
@@ -294,6 +302,10 @@ function resolvePlainConfig(rawConfig: unknown): ObjectiveRouterPluginConfig {
         typeof detectorRaw.readOnlyStreakThreshold === 'number'
           ? detectorRaw.readOnlyStreakThreshold
           : presetDefaults.readOnlyStreakThreshold,
+      guiSpinThreshold:
+        typeof detectorRaw.guiSpinThreshold === 'number'
+          ? detectorRaw.guiSpinThreshold
+          : presetDefaults.guiSpinThreshold,
       maxTurnDurationSec:
         typeof detectorRaw.maxTurnDurationSec === 'number'
           ? detectorRaw.maxTurnDurationSec
@@ -334,6 +346,7 @@ function toDetectorPatch(settings: DetectorSettingsShape): Partial<DetectorConfi
     preset: settings.preset,
     jaccardThreshold: settings.jaccardThreshold,
     readOnlyStreakThreshold: settings.readOnlyStreakThreshold,
+    guiSpinThreshold: settings.guiSpinThreshold,
     maxTurnDurationMs: Math.max(1000, Math.round(settings.maxTurnDurationSec * 1000)),
     escalateToL2Score: settings.escalateToL2Score,
     escalateToL3Score: settings.escalateToL3Score,
@@ -445,6 +458,9 @@ export function applyObjectiveRouter(
 
   const agentsBySession = new Map<string, AgentLike>();
   const lockedTierBySession = new Map<string, RouterTier>();
+  const lastRouterSelectedBySession = new Map<string, { provider: string; model: string }>();
+  const manualOverrideBySession = new Map<string, { provider: string; model: string; setAtMs: number }>();
+  const lastTurnErroredSessions = new Set<string>();
   const stepBuffers = new Map<string, StepBuffer>();
   const auditLogs: AuditLogEntry[] = [];
 
@@ -628,6 +644,11 @@ export function applyObjectiveRouter(
       return false;
     }
 
+    lastRouterSelectedBySession.set(agent.session.id, {
+      provider: selection.provider,
+      model: selection.model,
+    });
+
     const current = agent.model.current();
     if (
       current &&
@@ -652,17 +673,38 @@ export function applyObjectiveRouter(
     reasonSummary: string,
     score?: number,
     reasons: string[] = [],
+    options: { preferFallback?: boolean } = {},
   ): Promise<void> => {
     const cfg = resolvePlainConfig(rawConfig);
     const tierCfg = cfg.tiers[tier] ?? cfg.tiers.L2 ?? cfg.tiers.L1;
     const freeFallback = enrichMultiplier(cfg.tiers.L1.primary);
 
-    const primary = enrichMultiplier(tierCfg.primary);
-    const fallbacks = [
-      ...tierCfg.fallbacks.map(enrichMultiplier),
+    const configuredPrimary = enrichMultiplier(tierCfg.primary);
+    const configuredFallbacks = tierCfg.fallbacks.map(enrichMultiplier);
+    let primary = configuredPrimary;
+    let fallbacks = [
+      ...configuredFallbacks,
       ...cfg.tiers.L1.fallbacks.map(enrichMultiplier),
       freeFallback,
     ];
+
+    if (options.preferFallback) {
+      const distinctIdx = configuredFallbacks.findIndex(
+        (fb) => fb.provider !== configuredPrimary.provider || fb.model !== configuredPrimary.model,
+      );
+      if (distinctIdx >= 0) {
+        primary = configuredFallbacks[distinctIdx];
+        const remainingTierFallbacks = configuredFallbacks.filter((_, idx) => idx !== distinctIdx);
+        fallbacks = [
+          ...remainingTierFallbacks,
+          ...cfg.tiers.L1.fallbacks
+            .map(enrichMultiplier)
+            .filter((fb) => fb.provider !== primary.provider || fb.model !== primary.model),
+          configuredPrimary,
+          freeFallback,
+        ];
+      }
+    }
 
     const { decision } = await resolveRouteSafely(primary, fallbacks, freeFallback);
 
@@ -747,6 +789,9 @@ export function applyObjectiveRouter(
         if (typeof id === 'string') {
           agentsBySession.delete(id);
           lockedTierBySession.delete(id);
+          lastRouterSelectedBySession.delete(id);
+          manualOverrideBySession.delete(id);
+          lastTurnErroredSessions.delete(id);
           stepBuffers.delete(id);
           detector.resetSession(id);
         }
@@ -769,13 +814,71 @@ export function applyObjectiveRouter(
           const decision = detector.onUserMessage(sessionId, { sourceKind });
           if (sourceKind !== 'user') return;
 
+          const currentSel = agent.model?.current();
+          const lastRouterSel = lastRouterSelectedBySession.get(sessionId);
+          if (
+            !manualOverrideBySession.has(sessionId) &&
+            lastRouterSel &&
+            currentSel &&
+            (currentSel.provider !== lastRouterSel.provider || currentSel.model !== lastRouterSel.model)
+          ) {
+            manualOverrideBySession.set(sessionId, {
+              provider: currentSel.provider,
+              model: currentSel.model,
+              setAtMs: Date.now(),
+            });
+            pushAudit({
+              kind: 'action',
+              sessionId,
+              provider: currentSel.provider,
+              model: currentSel.model,
+              reasons: ['manual_model_detected_on_inbox'],
+              message: `检测到用户手动选模 (${currentSel.provider}/${currentSel.model})，跳过 L1 重置`,
+            });
+          }
+
+          const activeManualOverride = manualOverrideBySession.get(sessionId);
+          if (activeManualOverride) {
+            lastTurnErroredSessions.delete(sessionId);
+            pushAudit({
+              kind: 'route',
+              sessionId,
+              provider: activeManualOverride.provider,
+              model: activeManualOverride.model,
+              reasons: [...decision.reasons, 'manual_override_preserved'],
+              message: `尊重用户手动选模 (${activeManualOverride.provider}/${activeManualOverride.model})，保持当前模型`,
+            });
+            return;
+          }
+
           const targetTier = lockedTierBySession.get(sessionId) ?? decision.toTier;
+          const hadL1Error =
+            decision.fromTier === 'L1' &&
+            targetTier === 'L1' &&
+            !lockedTierBySession.has(sessionId) &&
+            lastTurnErroredSessions.has(sessionId);
+          lastTurnErroredSessions.delete(sessionId);
+
+          let preferFallback = false;
+          if (hadL1Error) {
+            const cfg = resolvePlainConfig(rawConfig);
+            const l1Primary = cfg.tiers.L1.primary;
+            preferFallback = cfg.tiers.L1.fallbacks.some(
+              (fb) => fb.provider !== l1Primary.provider || fb.model !== l1Primary.model,
+            );
+          }
+
           await selectTierModel(
             agent,
             targetTier,
-            lockedTierBySession.has(sessionId) ? '用户消息（手动锁档）' : '新用户轮次回归 L1',
+            lockedTierBySession.has(sessionId)
+              ? '用户消息（手动锁档）'
+              : preferFallback
+                ? 'L1 上轮异常结束，尝试 fallback'
+                : '新用户轮次回归 L1',
             0,
-            decision.reasons,
+            preferFallback ? [...decision.reasons, 'l1_error_prefer_fallback'] : decision.reasons,
+            { preferFallback },
           );
         },
       ),
@@ -813,6 +916,27 @@ export function applyObjectiveRouter(
         if (!sessionId) return;
         const agent = agentsBySession.get(sessionId);
         if (!agent || !isSessionManaged(agent)) return;
+
+        if (event?.type === 'model/selection') {
+          const rawSel = event?.data?.selection ?? event?.data ?? agent.model?.current();
+          const provider = typeof rawSel?.provider === 'string' ? rawSel.provider : undefined;
+          const model = typeof rawSel?.model === 'string' ? rawSel.model : undefined;
+          if (provider && model) {
+            const lastRouterSel = lastRouterSelectedBySession.get(sessionId);
+            if (!lastRouterSel || lastRouterSel.provider !== provider || lastRouterSel.model !== model) {
+              manualOverrideBySession.set(sessionId, { provider, model, setAtMs: Date.now() });
+              pushAudit({
+                kind: 'action',
+                sessionId,
+                provider,
+                model,
+                reasons: ['manual_model_selection'],
+                message: `检测到用户手动选模 (${provider}/${model})，暂停自动路由覆盖`,
+              });
+            }
+          }
+          return;
+        }
 
         if (event?.type === 'assistant/message') {
           const buf = getStepBuffer(sessionId);
@@ -866,10 +990,11 @@ export function applyObjectiveRouter(
             void refreshAndApplyRestores(currentRegion);
           }
 
+          const manualOverride = manualOverrideBySession.get(sessionId);
           const lockedTier = lockedTierBySession.get(sessionId);
           const desiredTier = lockedTier ?? decision.toTier;
 
-          if (decision.action === 'escalate' && !lockedTier) {
+          if (decision.action === 'escalate' && !lockedTier && !manualOverride) {
             pushAudit({
               kind: 'escalate',
               sessionId,
@@ -887,6 +1012,7 @@ export function applyObjectiveRouter(
               decision.reasons,
             );
           } else if (
+            !manualOverride &&
             currentSel &&
             currentRegion &&
             (bridge.resolveModelMultiplier(currentSel.provider, currentSel.model) ?? 0) > 0
@@ -904,6 +1030,12 @@ export function applyObjectiveRouter(
         }
 
         if (event?.type === 'turn/end') {
+          const reasonKind = event?.data?.reason?.kind ?? event?.reason?.kind;
+          if (reasonKind === 'error') {
+            lastTurnErroredSessions.add(sessionId);
+          } else {
+            lastTurnErroredSessions.delete(sessionId);
+          }
           ledgerStore.scheduleSave(quotaLedger);
         }
       }),
@@ -1065,10 +1197,12 @@ export function applyObjectiveRouter(
         sessionId: s.sessionId,
         currentTier: s.currentTier,
         lockedTier: lockedTierBySession.get(s.sessionId) ?? null,
+        manualOverride: manualOverrideBySession.get(s.sessionId) ?? null,
         hysteresisLocked: s.hysteresisLocked,
         thrashScore: s.thrashScore,
         topLevelSteps: s.topLevelSteps,
         consecutiveReadOnlySteps: s.consecutiveReadOnlySteps,
+        consecutiveGuiSteps: s.consecutiveGuiSteps,
         effectiveWriteCount: s.effectiveWriteCount,
       })),
       auditLogs: auditLogs.slice(0, 20),
@@ -1193,6 +1327,7 @@ export function applyObjectiveRouter(
                 return;
               }
               lockedTierBySession.set(sessionId, tier);
+              manualOverrideBySession.delete(sessionId);
               const agent = agentsBySession.get(sessionId);
               if (agent) {
                 await selectTierModel(agent, tier, `手动锁定档位 ${tier}`);
@@ -1215,6 +1350,8 @@ export function applyObjectiveRouter(
                 return;
               }
               lockedTierBySession.delete(sessionId);
+              manualOverrideBySession.delete(sessionId);
+              lastRouterSelectedBySession.delete(sessionId);
               pushAudit({
                 kind: 'action',
                 sessionId,
@@ -1251,6 +1388,7 @@ export function applyObjectiveRouter(
               const runtime = await buildRuntimePayload();
               const sessionSnap = sessionId ? detector.getSnapshot(sessionId) : undefined;
               const locked = sessionId ? lockedTierBySession.get(sessionId) : undefined;
+              const manualOverride = sessionId ? manualOverrideBySession.get(sessionId) : undefined;
               const cnSummary = runtime.regions.cn.accounts
                 .map((a) => `${a.accountName}:${a.effectiveSpent}/${a.dailyLimit || '∞'}(bal=${a.balance ?? '-'})`)
                 .join(', ');
@@ -1262,7 +1400,7 @@ export function applyObjectiveRouter(
                 text: [
                   `客观路由 (${runtime.dayKey}) | 总开关=${runtime.enabled ? '开' : '关'} | 自动退池=${runtime.autoRotatePool ? '开' : '关'}`,
                   sessionId
-                    ? `当前会话: tier=${locked ?? sessionSnap?.currentTier ?? 'L1'}${locked ? ' (已锁)' : ''}, score=${sessionSnap?.thrashScore ?? 0}, steps=${sessionSnap?.topLevelSteps ?? 0}`
+                    ? `当前会话: tier=${locked ?? sessionSnap?.currentTier ?? 'L1'}${locked ? ' (已锁)' : ''}${manualOverride ? ` [手动选模=${manualOverride.provider}/${manualOverride.model}]` : ''}, score=${sessionSnap?.thrashScore ?? 0}, steps=${sessionSnap?.topLevelSteps ?? 0}`
                     : '当前会话: 未知',
                   `CN: ${cnSummary || '无账号'}`,
                   `Global: ${globalSummary || '无账号'}`,
@@ -1276,6 +1414,7 @@ export function applyObjectiveRouter(
                 return { kind: 'error', text: '用法: /objroute lock L1|L2|L3' };
               }
               lockedTierBySession.set(sessionId, tier);
+              manualOverrideBySession.delete(sessionId);
               agentsBySession.set(sessionId, agent);
               await selectTierModel(agent, tier, `斜杠命令锁定 ${tier}`);
               return { kind: 'success', text: `已将当前会话锁定至 ${tier}` };
@@ -1284,7 +1423,9 @@ export function applyObjectiveRouter(
             if (sub === 'unlock') {
               if (!sessionId) return { kind: 'error', text: '无法识别当前会话' };
               lockedTierBySession.delete(sessionId);
-              return { kind: 'success', text: '已解除当前会话档位锁定' };
+              manualOverrideBySession.delete(sessionId);
+              lastRouterSelectedBySession.delete(sessionId);
+              return { kind: 'success', text: '已解除当前会话档位锁定与手动选模覆盖' };
             }
 
             if (sub === 'refresh') {

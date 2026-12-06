@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
       conservative: {
         jaccardThreshold: 0.48,
         readOnlyStreakThreshold: 4,
+        guiSpinThreshold: 5,
         maxTurnDurationSec: 180,
         escalateToL2Score: 85,
         escalateToL3Score: 165,
@@ -18,6 +19,7 @@ window.__ModuleLoader__.load({
       balanced: {
         jaccardThreshold: 0.42,
         readOnlyStreakThreshold: 3,
+        guiSpinThreshold: 4,
         maxTurnDurationSec: 120,
         escalateToL2Score: 65,
         escalateToL3Score: 135,
@@ -25,6 +27,7 @@ window.__ModuleLoader__.load({
       sensitive: {
         jaccardThreshold: 0.36,
         readOnlyStreakThreshold: 2,
+        guiSpinThreshold: 3,
         maxTurnDurationSec: 90,
         escalateToL2Score: 45,
         escalateToL3Score: 100,
@@ -837,6 +840,24 @@ window.__ModuleLoader__.load({
                   const n = Number(e.target.value);
                   if (Number.isFinite(n)) {
                     void savePatch({ detector: { ...detector, readOnlyStreakThreshold: n } });
+                  }
+                },
+              }),
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              h('span', { style: styles.muted }, '连续 GUI 空转步数阈值'),
+              h('input', {
+                type: 'number',
+                step: '1',
+                style: styles.input,
+                defaultValue: String(detector.guiSpinThreshold ?? 4),
+                key: 'gui:' + String(detector.guiSpinThreshold),
+                onBlur: (e) => {
+                  const n = Number(e.target.value);
+                  if (Number.isFinite(n)) {
+                    void savePatch({ detector: { ...detector, guiSpinThreshold: n } });
                   }
                 },
               }),

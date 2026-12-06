@@ -90,6 +90,10 @@ export interface DetectorConfig {
     readOnlyStreakThreshold: number;
     weightReadOnlySpin: number;
     weightSingleToolMicroStep: number;
+    guiToolPattern: RegExp | string;
+    guiSpinThreshold: number;
+    weightGuiSpin: number;
+    weightVisionMismatch: number;
     toolErrorStreakThreshold: number;
     weightConsecutiveToolErrors: number;
     weightDuplicateToolCall: number;
@@ -120,10 +124,14 @@ export interface SessionDetectorSnapshot {
     topLevelSteps: number;
     subCallCount: number;
     consecutiveReadOnlySteps: number;
+    consecutiveGuiSteps: number;
     consecutiveToolErrorSteps: number;
     effectiveWriteCount: number;
     verificationPassCount: number;
     totalNoWriteTokens: number;
+    stepsSinceLastWrite: number;
+    tokensSinceLastWrite: number;
+    lastEffectiveWriteAtMs: number;
     recentAssistantTexts: string[];
     recentToolSignatures: string[];
 }

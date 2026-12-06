@@ -13,6 +13,9 @@ import {
 const DEFAULT_WRITE_TOOL_PATTERN = /write|edit|patch|apply|create|replace|save|delete|rename/i;
 const DEFAULT_WRITE_TOOL_EXCLUDE_PATTERN =
   /(^|[_-])(create_session|fork_session|new_session|session_create)($|[_-])/i;
+const DEFAULT_GUI_TOOL_PATTERN =
+  /mcp__windows__|windows_desktop|read_image|dsh_browser_screenshot|edge_screenshot|capture-window\.ps1/i;
+const DEFAULT_SHELL_TOOL_PATTERN = /^(pwsh|powershell|run_command|bash|shell)$/i;
 const DEFAULT_VERIFICATION_COMMAND_PATTERN =
   /\b(npm(\.cmd)?\s+(run\s+)?(test|build|check|lint)|pnpm\s+(test|build)|yarn\s+(test|build)|node\s+--test|vitest|jest|pytest|cargo\s+test|go\s+test|tsc\b)\b/i;
 
@@ -27,6 +30,11 @@ export const DETECTOR_PRESETS: Record<DetectorPresetName, DetectorConfig> = {
     readOnlyStreakThreshold: 4,
     weightReadOnlySpin: 10,
     weightSingleToolMicroStep: 5,
+
+    guiToolPattern: DEFAULT_GUI_TOOL_PATTERN,
+    guiSpinThreshold: 5,
+    weightGuiSpin: 20,
+    weightVisionMismatch: 35,
 
     toolErrorStreakThreshold: 3,
     weightConsecutiveToolErrors: 20,
@@ -61,6 +69,11 @@ export const DETECTOR_PRESETS: Record<DetectorPresetName, DetectorConfig> = {
     weightReadOnlySpin: 12,
     weightSingleToolMicroStep: 6,
 
+    guiToolPattern: DEFAULT_GUI_TOOL_PATTERN,
+    guiSpinThreshold: 4,
+    weightGuiSpin: 24,
+    weightVisionMismatch: 45,
+
     toolErrorStreakThreshold: 2,
     weightConsecutiveToolErrors: 22,
     weightDuplicateToolCall: 16,
@@ -93,6 +106,11 @@ export const DETECTOR_PRESETS: Record<DetectorPresetName, DetectorConfig> = {
     readOnlyStreakThreshold: 2,
     weightReadOnlySpin: 15,
     weightSingleToolMicroStep: 8,
+
+    guiToolPattern: DEFAULT_GUI_TOOL_PATTERN,
+    guiSpinThreshold: 3,
+    weightGuiSpin: 28,
+    weightVisionMismatch: 55,
 
     toolErrorStreakThreshold: 2,
     weightConsecutiveToolErrors: 26,
@@ -241,6 +259,21 @@ export function isVerificationPassTool(
   return verifyRegex.test(argsText);
 }
 
+export function isGuiTool(
+  tool: ToolEventInput,
+  config: Pick<DetectorConfig, 'guiToolPattern'>,
+): boolean {
+  if (!tool.isTopLevel) return false;
+  const guiRegex = compileRegex(config.guiToolPattern);
+  if (!guiRegex) return false;
+  if (guiRegex.test(tool.toolName)) return true;
+  if (DEFAULT_SHELL_TOOL_PATTERN.test(tool.toolName)) {
+    const argsText = serializeArgsText(tool.arguments);
+    return guiRegex.test(argsText);
+  }
+  return false;
+}
+
 interface InternalSessionState {
   sessionId: string;
   currentTier: RouterTier;
@@ -252,10 +285,14 @@ interface InternalSessionState {
   topLevelSteps: number;
   subCallCount: number;
   consecutiveReadOnlySteps: number;
+  consecutiveGuiSteps: number;
   consecutiveToolErrorSteps: number;
   effectiveWriteCount: number;
   verificationPassCount: number;
   totalNoWriteTokens: number;
+  stepsSinceLastWrite: number;
+  tokensSinceLastWrite: number;
+  lastEffectiveWriteAtMs: number;
   recentAssistantTexts: string[];
   recentToolSignatures: string[];
   pendingTools: ToolEventInput[];
@@ -274,10 +311,14 @@ function toSnapshot(state: InternalSessionState): SessionDetectorSnapshot {
     topLevelSteps: state.topLevelSteps,
     subCallCount: state.subCallCount,
     consecutiveReadOnlySteps: state.consecutiveReadOnlySteps,
+    consecutiveGuiSteps: state.consecutiveGuiSteps,
     consecutiveToolErrorSteps: state.consecutiveToolErrorSteps,
     effectiveWriteCount: state.effectiveWriteCount,
     verificationPassCount: state.verificationPassCount,
     totalNoWriteTokens: state.totalNoWriteTokens,
+    stepsSinceLastWrite: state.stepsSinceLastWrite,
+    tokensSinceLastWrite: state.tokensSinceLastWrite,
+    lastEffectiveWriteAtMs: state.lastEffectiveWriteAtMs,
     recentAssistantTexts: [...state.recentAssistantTexts],
     recentToolSignatures: [...state.recentToolSignatures],
   };
@@ -295,10 +336,14 @@ function createInitialState(sessionId: string, nowMs: number): InternalSessionSt
     topLevelSteps: 0,
     subCallCount: 0,
     consecutiveReadOnlySteps: 0,
+    consecutiveGuiSteps: 0,
     consecutiveToolErrorSteps: 0,
     effectiveWriteCount: 0,
     verificationPassCount: 0,
     totalNoWriteTokens: 0,
+    stepsSinceLastWrite: 0,
+    tokensSinceLastWrite: 0,
+    lastEffectiveWriteAtMs: nowMs,
     recentAssistantTexts: [],
     recentToolSignatures: [],
     pendingTools: [],
@@ -388,10 +433,14 @@ export class ObjectiveDetector {
     state.topLevelSteps = 0;
     state.subCallCount = 0;
     state.consecutiveReadOnlySteps = 0;
+    state.consecutiveGuiSteps = 0;
     state.consecutiveToolErrorSteps = 0;
     state.effectiveWriteCount = 0;
     state.verificationPassCount = 0;
     state.totalNoWriteTokens = 0;
+    state.stepsSinceLastWrite = 0;
+    state.tokensSinceLastWrite = 0;
+    state.lastEffectiveWriteAtMs = nowMs;
     state.recentAssistantTexts = [];
     state.recentToolSignatures = [];
     state.pendingTools = [];
@@ -475,6 +524,32 @@ export class ObjectiveDetector {
       }
     }
 
+    // Signal 2b: GUI / Computer-Use spin & vision model incompatibility
+    const guiToolInStep = topLevelTools.some((t) => isGuiTool(t, cfg));
+    if (guiToolInStep) {
+      state.consecutiveGuiSteps += 1;
+      if (state.consecutiveGuiSteps >= cfg.guiSpinThreshold) {
+        state.thrashScore += cfg.weightGuiSpin;
+        reasons.push(
+          `gui_spin(streak=${state.consecutiveGuiSteps}>=${cfg.guiSpinThreshold},+${cfg.weightGuiSpin})`,
+        );
+      }
+    } else {
+      state.consecutiveGuiSteps = 0;
+    }
+
+    const visionMismatchInStep = stepTools.some(
+      (t) =>
+        t.isError &&
+        /IMAGE_UNSUPPORTED_MODEL/i.test(
+          `${t.errorCode ?? ''} ${t.errorMessage ?? ''} ${t.outputText ?? ''}`,
+        ),
+    );
+    if (visionMismatchInStep) {
+      state.thrashScore += cfg.weightVisionMismatch;
+      reasons.push(`vision_model_mismatch(+${cfg.weightVisionMismatch})`);
+    }
+
     // Signal 3: Consecutive tool errors & duplicate tool/args signature
     const stepHasTopLevelError = topLevelTools.some((t) => t.isError);
     if (stepHasTopLevelError) {
@@ -503,31 +578,33 @@ export class ObjectiveDetector {
       }
     }
 
-    // Signal 4: Turn duration, no-write step cap, and no-write token bloat
-    const elapsedMs = Math.max(0, nowMs - state.turnStartedAtMs);
-    if (!effectiveWriteInStep && state.effectiveWriteCount === 0) {
+    // Signal 4: Incremental duration, no-write step cap, and no-write token bloat since last effective write
+    const elapsedSinceWriteMs = Math.max(0, nowMs - state.lastEffectiveWriteAtMs);
+    if (!effectiveWriteInStep) {
+      state.stepsSinceLastWrite += 1;
       const stepTokens = computeNonCacheReadTokens(event.usage);
+      state.tokensSinceLastWrite += stepTokens;
       state.totalNoWriteTokens += stepTokens;
 
-      if (elapsedMs > cfg.maxTurnDurationMs && !state.durationPenaltyApplied) {
+      if (elapsedSinceWriteMs > cfg.maxTurnDurationMs && !state.durationPenaltyApplied) {
         state.thrashScore += cfg.weightTurnDurationExceeded;
         state.durationPenaltyApplied = true;
         reasons.push(
-          `turn_duration_exceeded(${elapsedMs}ms>${cfg.maxTurnDurationMs}ms,+${cfg.weightTurnDurationExceeded})`,
+          `turn_duration_exceeded(${elapsedSinceWriteMs}ms>${cfg.maxTurnDurationMs}ms,+${cfg.weightTurnDurationExceeded})`,
         );
       }
 
-      if (state.topLevelSteps >= cfg.maxStepsWithoutWrite) {
+      if (state.stepsSinceLastWrite >= cfg.maxStepsWithoutWrite) {
         state.thrashScore += cfg.weightStepCapExceeded;
         reasons.push(
-          `steps_without_write_cap(${state.topLevelSteps}>=${cfg.maxStepsWithoutWrite},+${cfg.weightStepCapExceeded})`,
+          `steps_without_write_cap(${state.stepsSinceLastWrite}>=${cfg.maxStepsWithoutWrite},+${cfg.weightStepCapExceeded})`,
         );
       }
 
-      if (state.totalNoWriteTokens > cfg.maxNoWriteTokens) {
+      if (state.tokensSinceLastWrite > cfg.maxNoWriteTokens) {
         state.thrashScore += cfg.weightTokenBloat;
         reasons.push(
-          `no_write_token_bloat(${state.totalNoWriteTokens}>${cfg.maxNoWriteTokens},+${cfg.weightTokenBloat})`,
+          `no_write_token_bloat(${state.tokensSinceLastWrite}>${cfg.maxNoWriteTokens},+${cfg.weightTokenBloat})`,
         );
       }
     }
@@ -536,7 +613,11 @@ export class ObjectiveDetector {
     if (effectiveWriteInStep) {
       state.effectiveWriteCount += 1;
       state.consecutiveReadOnlySteps = 0;
+      state.stepsSinceLastWrite = 0;
+      state.tokensSinceLastWrite = 0;
+      state.lastEffectiveWriteAtMs = nowMs;
       state.totalNoWriteTokens = 0;
+      state.durationPenaltyApplied = false;
       state.thrashScore = Math.max(0, state.thrashScore - cfg.decayOnEffectiveWrite);
       reasons.push(`effective_write_decay(-${cfg.decayOnEffectiveWrite})`);
     }
@@ -573,6 +654,10 @@ export class ObjectiveDetector {
         // Reset L2 baseline so normal L2 context reads do not immediately bounce to L3
         state.thrashScore = 0;
         state.consecutiveReadOnlySteps = 0;
+        state.consecutiveGuiSteps = 0;
+        state.stepsSinceLastWrite = 0;
+        state.tokensSinceLastWrite = 0;
+        state.lastEffectiveWriteAtMs = nowMs;
         state.totalNoWriteTokens = 0;
         state.durationPenaltyApplied = false;
       }

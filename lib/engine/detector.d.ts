@@ -9,6 +9,7 @@ export declare function computeBigramJaccard(a: string, b: string): number;
 export declare function buildToolSignature(tool: ToolEventInput): string;
 export declare function isEffectiveWriteTool(tool: ToolEventInput, config: Pick<DetectorConfig, 'writeToolPattern' | 'writeToolExcludePattern'>): boolean;
 export declare function isVerificationPassTool(tool: ToolEventInput, config: Pick<DetectorConfig, 'verificationCommandPattern'>): boolean;
+export declare function isGuiTool(tool: ToolEventInput, config: Pick<DetectorConfig, 'guiToolPattern'>): boolean;
 export declare class ObjectiveDetector {
     private config;
     private readonly sessions;

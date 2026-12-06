@@ -482,4 +482,143 @@ describe('ObjectiveDetector & anti-thrash replay suite', () => {
     // Only non-cache-read tokens (3 * 1550 = 4650) were accumulated
     assert.equal(detector.getSnapshot(sessionId)?.totalNoWriteTokens, 4_650);
   });
+
+  it('7. GUI 空转检测（含 pwsh capture-window.ps1）与 IMAGE_UNSUPPORTED_MODEL 视觉不兼容即时惩罚', () => {
+    const detector = new ObjectiveDetector('balanced');
+    const sessionId = 'replay-gui-spin-07';
+    const t0 = 1_700_000_500_000;
+
+    detector.onUserMessage(sessionId, { sourceKind: 'user', nowMs: t0 });
+
+    // Step 1: non-GUI read resets consecutiveGuiSteps = 0
+    const s1 = detector.onStepEnd(sessionId, {
+      assistantText: '先读取配置文件确认设置。',
+      tools: [{ toolName: 'read_file', arguments: { path: 'config.json' }, isTopLevel: true, isError: false }],
+      nowMs: t0 + 5_000,
+    });
+    assert.equal(s1.snapshot.consecutiveGuiSteps, 0);
+
+    // Steps 2..5: 4 consecutive GUI / screenshot steps hit balanced guiSpinThreshold=4
+    const guiSteps = [
+      {
+        text: '启动 capture-window 脚本截取桌面游戏窗口当前画面。',
+        tool: { toolName: 'pwsh', arguments: { command: 'powershell -File capture-window.ps1 -Title Game' }, isTopLevel: true, isError: false },
+      },
+      {
+        text: '调用 read_image 分析刚保存的截图是否出现按钮。',
+        tool: { toolName: 'read_image', arguments: { path: '_shot1.png' }, isTopLevel: true, isError: false },
+      },
+      {
+        text: '尝试坐标点击登录弹窗确认区域。',
+        tool: { toolName: 'mcp__windows__Click', arguments: { x: 100, y: 200 }, isTopLevel: true, isError: false },
+      },
+      {
+        text: '打开浏览器页面截图核对光影下载说明文档。',
+        tool: { toolName: 'dsh_browser_screenshot', arguments: { fullPage: false }, isTopLevel: true, isError: false },
+      },
+    ];
+    let escalatedStep: number | undefined;
+    let sawGuiSpinReason = false;
+    for (let i = 0; i < guiSteps.length; i += 1) {
+      const dec = detector.onStepEnd(sessionId, {
+        assistantText: guiSteps[i].text,
+        tools: [guiSteps[i].tool],
+        nowMs: t0 + (i + 2) * 5_000,
+      });
+      if (dec.reasons.some((r) => r.startsWith('gui_spin('))) sawGuiSpinReason = true;
+      if (dec.action === 'escalate' && dec.toTier === 'L2' && escalatedStep === undefined) {
+        escalatedStep = i + 2;
+      }
+    }
+    assert.equal(sawGuiSpinReason, true);
+    assert.ok(escalatedStep !== undefined && escalatedStep <= 5);
+    assert.equal(detector.getSnapshot(sessionId)?.currentTier, 'L2');
+
+    // Separate session: IMAGE_UNSUPPORTED_MODEL immediate penalty triggers escalation quickly
+    const visionSession = 'replay-vision-mismatch-07b';
+    detector.onUserMessage(visionSession, { sourceKind: 'user', nowMs: t0 });
+    detector.onStepEnd(visionSession, {
+      assistantText: '尝试读取截图确认界面状态。',
+      tools: [{ toolName: 'read_image', arguments: { path: '_shot.png' }, isTopLevel: true, isError: false }],
+      nowMs: t0 + 5_000,
+    });
+    const visionErrDec = detector.onStepEnd(visionSession, {
+      assistantText: '再次读取截图确认界面按钮。',
+      tools: [
+        {
+          toolName: 'read_image',
+          arguments: { path: '_shot2.png' },
+          isTopLevel: true,
+          isError: true,
+          errorCode: 'IMAGE_UNSUPPORTED_MODEL',
+          errorMessage: 'current model does not accept image input',
+        },
+      ],
+      nowMs: t0 + 10_000,
+    });
+    assert.ok(visionErrDec.reasons.some((r) => r.startsWith('vision_model_mismatch(')));
+    assert.equal(visionErrDec.action, 'escalate');
+    assert.equal(visionErrDec.toTier, 'L2');
+  });
+
+  it('8. Signal 4 写后停滞检测不再永久失效：一次临时写入后继续空转仍按距上次写入增量惩罚', () => {
+    const detector = new ObjectiveDetector('balanced');
+    const sessionId = 'replay-post-write-stall-08';
+    const t0 = 1_700_000_600_000;
+
+    detector.onUserMessage(sessionId, { sourceKind: 'user', nowMs: t0 });
+
+    // Step 1: effective write (e.g. a temp script) -> resets counters
+    const w1 = detector.onStepEnd(sessionId, {
+      assistantText: '先写一个临时探查脚本。',
+      tools: [{ toolName: 'write_file', arguments: { path: '_probe.ps1' }, isTopLevel: true, isError: false }],
+      nowMs: t0 + 5_000,
+    });
+    assert.equal(w1.snapshot.effectiveWriteCount, 1);
+    assert.equal(w1.snapshot.stepsSinceLastWrite, 0);
+    assert.equal(w1.snapshot.tokensSinceLastWrite, 0);
+    assert.equal(w1.snapshot.lastEffectiveWriteAtMs, t0 + 5_000);
+
+    // Next 6 steps: no writes, distinct texts & tool args, with incremental tokens + duration > 120s
+    const stallTexts = [
+      '检查用户文档目录中是否存在旧版本配置文件。',
+      '搜索系统环境变量与注册表项确认安装路径。',
+      '枚举应用日志文件夹并筛选最近的警告记录。',
+      '对比插件清单与官方兼容矩阵中的版本号。',
+      '测试本地端口监听状态与后台进程存活情况。',
+      '汇总诊断输出，仍然找不到关键字段所在位置。',
+    ];
+    let escalated = false;
+    let sawPostWriteCap = false;
+    let sawPostWriteDuration = false;
+    for (let i = 0; i < stallTexts.length; i += 1) {
+      const dec = detector.onStepEnd(sessionId, {
+        assistantText: stallTexts[i],
+        tools: [
+          {
+            toolName: 'run_command',
+            arguments: { command: `dir path_${i}` },
+            isTopLevel: true,
+            isError: false,
+          },
+          {
+            toolName: 'grep_search',
+            arguments: { query: `key_${i}` },
+            isTopLevel: true,
+            isError: false,
+          },
+        ],
+        usage: { inputTokens: 6_000, outputTokens: 1_500 },
+        nowMs: t0 + 25_000 + i * 25_000,
+      });
+      if (dec.reasons.some((r) => r.startsWith('steps_without_write_cap('))) sawPostWriteCap = true;
+      if (dec.reasons.some((r) => r.startsWith('turn_duration_exceeded('))) sawPostWriteDuration = true;
+      if (dec.action === 'escalate') escalated = true;
+    }
+
+    assert.equal(sawPostWriteCap, true);
+    assert.equal(sawPostWriteDuration, true);
+    assert.equal(escalated, true);
+    assert.equal(detector.getSnapshot(sessionId)?.currentTier, 'L2');
+  });
 });

@@ -176,6 +176,12 @@ export interface DetectorConfig {
   weightReadOnlySpin: number;
   weightSingleToolMicroStep: number;
 
+  // 2b. GUI / Computer-Use spin & vision mismatch
+  guiToolPattern: RegExp | string;
+  guiSpinThreshold: number;
+  weightGuiSpin: number;
+  weightVisionMismatch: number;
+
   // 3. Consecutive tool errors & duplicate tool/args signature
   toolErrorStreakThreshold: number;
   weightConsecutiveToolErrors: number;
@@ -214,10 +220,14 @@ export interface SessionDetectorSnapshot {
   topLevelSteps: number;
   subCallCount: number;
   consecutiveReadOnlySteps: number;
+  consecutiveGuiSteps: number;
   consecutiveToolErrorSteps: number;
   effectiveWriteCount: number;
   verificationPassCount: number;
   totalNoWriteTokens: number;
+  stepsSinceLastWrite: number;
+  tokensSinceLastWrite: number;
+  lastEffectiveWriteAtMs: number;
   recentAssistantTexts: string[];
   recentToolSignatures: string[];
 }

@@ -772,4 +772,225 @@ describe('WorkBuddyBridge, Host Runtime & Client UI smoke suite', () => {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('5. 尊重手动切模型、/objroute unlock 恢复自动路由，以及 L1 异常结束后优先切向 fallback', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'dsh-obj-router-manual-'));
+    try {
+      const emitter = new EventEmitter();
+      const routes = new Map<string, (req: any, res: any) => Promise<void> | void>();
+      let registeredCmd: any;
+
+      const settings = makeMockSettings({
+        accounts: { cn: 'c1', global: 'g1' },
+        regions: {
+          cn: {
+            enabled: true,
+            lastCatalog: [
+              { id: 'hy4flash-free', creditMultiplier: 0 },
+              { id: 'minimax-m4', creditMultiplier: 0.35 },
+            ],
+            pool: { enabled: true, memberAccountIds: ['c1'] },
+          },
+          global: {
+            enabled: true,
+            lastCatalog: [
+              { id: 'deepseek-v4.1-flash', creditMultiplier: 0 },
+              { id: 'deepseek-v4.1-flash-sg', creditMultiplier: 0.03 },
+            ],
+            pool: { enabled: true, memberAccountIds: ['g1'] },
+          },
+        },
+      });
+
+      const ctx: DshPluginContext = {
+        settings,
+        llm: {
+          async resolveModelInfo(provider: string, model: string) {
+            return {
+              provider,
+              id: model,
+              reasoning: { efforts: [{ id: 'high' }, { id: 'max' }], defaultEffort: 'high' },
+            };
+          },
+        },
+        effect(fn) {
+          const d = fn();
+          return () => d?.();
+        },
+        on(event, listener) {
+          emitter.on(event, listener);
+          return () => emitter.off(event, listener);
+        },
+        get(name) {
+          if (name === 'webServer') {
+            return {
+              port: 28000,
+              getOrigin: () => 'http://127.0.0.1:28000',
+              register(route: any) {
+                routes.set(route.path, route.handler);
+                return () => routes.delete(route.path);
+              },
+            };
+          }
+          if (name === 'commands') {
+            return {
+              register(def: any) {
+                registeredCmd = def;
+                return () => {
+                  registeredCmd = undefined;
+                };
+              },
+            };
+          }
+          return undefined;
+        },
+        inject(deps, cb) {
+          if (deps.includes('webServer') || deps.includes('commands')) cb(ctx);
+          return () => {};
+        },
+      };
+
+      const ledgerPath = join(tempDir, 'objective-router-ledger.json');
+      const { applyObjectiveRouter } = await import('../src/runtime/plugin.js');
+      applyObjectiveRouter(
+        ctx,
+        {
+          enabled: { get: () => true },
+          autoRotatePool: { get: () => true },
+          tiers: {
+            get: () => ({
+              L1: {
+                tier: 'L1',
+                primary: { provider: 'workbuddy-global', model: 'deepseek-v4.1-flash', reasoningEffort: 'max', creditMultiplier: 0 },
+                fallbacks: [{ provider: 'workbuddy-global', model: 'deepseek-v4.1-flash-sg', reasoningEffort: 'max', creditMultiplier: 0.03 }],
+              },
+              L2: {
+                tier: 'L2',
+                primary: { provider: 'workbuddy', model: 'minimax-m4', reasoningEffort: 'max', creditMultiplier: 0.35 },
+                fallbacks: [],
+              },
+              L3: {
+                tier: 'L3',
+                primary: { provider: 'workbuddy', model: 'minimax-m4', reasoningEffort: 'max', creditMultiplier: 0.35 },
+                fallbacks: [],
+              },
+            }),
+          },
+          detector: {
+            get: () => ({
+              preset: 'sensitive',
+              guiSpinThreshold: 2,
+            }),
+          },
+        },
+        {
+          dshHomeDir: tempDir,
+          ledgerFilePath: ledgerPath,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            async json() {
+              return { accounts: [{ id: 'g1', accountName: 'G-1', selected: true, credits: 100 }] };
+            },
+          }),
+        },
+      );
+
+      let currentModel: any = { provider: 'workbuddy-global', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' };
+      const selections: any[] = [];
+      const agent: AgentLike = {
+        ctx: {},
+        session: { id: 'sess-manual-01', header: { origin: 'user', agentPreset: 'claude-code' } },
+        model: {
+          current: () => currentModel,
+          select(sel) {
+            currentModel = sel;
+            selections.push(sel);
+          },
+        },
+      };
+
+      emitter.emit('agent/created', { agent });
+
+      // 1. Initial user message routes to L1 primary (deepseek-v4.1-flash)
+      emitter.emit('agent/inbox/inserted', { agent, message: { source: { kind: 'user' } } });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(currentModel.model, 'deepseek-v4.1-flash');
+
+      // 2. L1 turn ends with error -> next user message prefers distinct L1 fallback (deepseek-v4.1-flash-sg)
+      emitter.emit('session/event', agent.session, {
+        type: 'turn/end',
+        data: { reason: { kind: 'error', failure: { code: 'REQUEST_TOO_LARGE' } } },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      emitter.emit('agent/inbox/inserted', { agent, message: { source: { kind: 'user' } } });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(currentModel.model, 'deepseek-v4.1-flash-sg');
+
+      // 3. User manually switches model to google/gemini-4-hydrogen
+      currentModel = { provider: 'google', model: 'gemini-4-hydrogen', reasoningEffort: 'high' };
+      emitter.emit('session/event', agent.session, {
+        type: 'model/selection',
+        data: { provider: 'google', model: 'gemini-4-hydrogen' },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const selectionCountBeforeUserMsg = selections.length;
+      // Subsequent user message MUST NOT reset back to L1
+      emitter.emit('agent/inbox/inserted', { agent, message: { source: { kind: 'user' } } });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(currentModel.provider, 'google');
+      assert.equal(currentModel.model, 'gemini-4-hydrogen');
+      assert.equal(selections.length, selectionCountBeforeUserMsg);
+
+      // Even if steps thrash/spin on GUI, step/end MUST NOT override user's manual model
+      for (let i = 0; i < 3; i += 1) {
+        emitter.emit('session/event', agent.session, {
+          type: 'tool/result',
+          data: { message: { toolCallId: `c-${i}`, toolName: 'read_image', isError: false } },
+        });
+        emitter.emit('session/event', agent.session, { type: 'step/end' });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(currentModel.provider, 'google');
+      assert.equal(currentModel.model, 'gemini-4-hydrogen');
+      assert.equal(selections.length, selectionCountBeforeUserMsg);
+
+      // /objroute status & /runtime show manualOverride
+      const statusOut = await registeredCmd.handler({ agent, rawInput: 'status' });
+      assert.equal(statusOut.kind, 'success');
+      assert.ok(statusOut.text.includes('google/gemini-4-hydrogen'));
+
+      let body200 = '';
+      await routes.get(RUNTIME_PATH)!(
+        { method: 'GET', headers: {}, socket: { remoteAddress: '127.0.0.1' } },
+        {
+          writableEnded: false,
+          statusCode: 200,
+          setHeader() {},
+          end(chunk: string) {
+            body200 = chunk;
+          },
+        },
+      );
+      const runtimeJson = JSON.parse(body200);
+      const sessRow = runtimeJson.activeSessions.find((s: any) => s.sessionId === 'sess-manual-01');
+      assert.equal(sessRow.manualOverride?.provider, 'google');
+      assert.equal(sessRow.manualOverride?.model, 'gemini-4-hydrogen');
+
+      // 4. /objroute unlock clears manualOverride and restores auto-routing on next user turn
+      const unlockOut = await registeredCmd.handler({ agent, rawInput: 'unlock' });
+      assert.equal(unlockOut.kind, 'success');
+
+      emitter.emit('agent/inbox/inserted', { agent, message: { source: { kind: 'user' } } });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(currentModel.provider, 'workbuddy-global');
+      assert.equal(currentModel.model, 'deepseek-v4.1-flash');
+
+      await new Promise((r) => setTimeout(r, 35));
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });
