@@ -1,0 +1,73 @@
+{
+  "name": "dsh-objective-router",
+  "version": "0.1.0",
+  "description": "DSH 智能路由插件：基于客观反蠢探针（L1→L2→L3）与 WorkBuddy 双区多号每日积分级联账本的自动升档与防空转路由",
+  "license": "MIT",
+  "author": "geli55958",
+  "type": "module",
+  "main": "./lib/index.js",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "router",
+    "workbuddy",
+    "anti-thrash",
+    "quota"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/geli55958/dsh-objective-router.git"
+  },
+  "homepage": "https://github.com/geli55958/dsh-objective-router#readme",
+  "bugs": {
+    "url": "https://github.com/geli55958/dsh-objective-router/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.2-rc.1 <0.3.0"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build:client": "node -e \"import('node:fs').then(fs => { fs.mkdirSync('lib', { recursive: true }); fs.copyFileSync('src/client.js', 'lib/client.js'); })\"",
+    "build": "tsc -p tsconfig.json && npm run build:client",
+    "build:test": "tsc -p tsconfig.test.json",
+    "test": "npm run build && npm run build:test && node --test build-tests/tests/*.test.js",
+    "pack:bundle": "npm run build && npm pack"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.8.0"
+  }
+}

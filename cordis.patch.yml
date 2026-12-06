@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-objective-router
+      name: dsh-objective-router
+      config: {}

@@ -1,0 +1,7 @@
+node_modules/
+build-tests/
+LOCAL_SPEC.md
+*.tgz
+*.log
+.DS_Store
+Thumbs.db
