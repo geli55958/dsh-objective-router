@@ -1,6 +1,6 @@
 {
   "name": "dsh-objective-router",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DSH 智能路由插件：基于客观反蠢探针（L1→L2→L3）与 WorkBuddy 双区多号每日积分级联账本的自动升档与防空转路由",
   "license": "MIT",
   "author": "geli55958",
